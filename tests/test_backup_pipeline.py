@@ -1,357 +1,334 @@
-"""
-Test suite for AWS Data Backup Pipeline
+"""Behavior tests for the active AWS Backup Operations Platform workflows."""
 
-This module contains comprehensive tests for the backup and restore functionality
-using moto for AWS service mocking.
-"""
-
-import pytest
-import boto3
-from moto import mock_ec2, mock_rds, mock_s3, mock_sns
-from datetime import datetime, timedelta
-import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock
 import sys
 
-# Add src directory to path for imports
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from backup_manager import BackupManager
-from restore_manager import RestoreManager
 
 
-class TestBackupManager:
-    """Test cases for BackupManager class."""
-    
-    @mock_ec2
-    @mock_s3
-    @mock_sns
-    def setup_method(self):
-        """Set up test environment before each test."""
-        os.environ['AWS_REGION'] = 'us-east-1'
-        os.environ['BACKUP_BUCKET'] = 'test-backup-bucket'
-        os.environ['BACKUP_RETENTION_DAYS'] = '7'
-        
-        self.backup_manager = BackupManager()
-        
-        # Create test EC2 instance
-        self.ec2 = boto3.client('ec2', region_name='us-east-1')
-        
-        # Create VPC and subnet for testing
-        vpc = self.ec2.create_vpc(CidrBlock='10.0.0.0/16')
-        subnet = self.ec2.create_subnet(
-            VpcId=vpc['Vpc']['VpcId'],
-            CidrBlock='10.0.1.0/24'
-        )
-        
-        # Create test instance
-        response = self.ec2.run_instances(
-            ImageId='ami-12345678',
-            MinCount=1,
-            MaxCount=1,
-            InstanceType='t2.micro',
-            SubnetId=subnet['Subnet']['SubnetId']
-        )
-        self.test_instance_id = response['Instances'][0]['InstanceId']
-    
-    @mock_ec2
-    @mock_s3
-    @mock_sns
-    def test_backup_ec2_instances_success(self):
-        """Test successful EC2 instance backup."""
-        # Run backup
-        result = self.backup_manager.backup_ec2_instances([self.test_instance_id])
-        
-        # Verify results
-        assert len(result['success']) > 0
-        assert len(result['failed']) == 0
-        assert result['success'][0]['instance_id'] == self.test_instance_id
-        
-        # Verify snapshot was created
-        snapshots = self.ec2.describe_snapshots(OwnerIds=['self'])
-        assert len(snapshots['Snapshots']) > 0
-    
-    @mock_rds
-    @mock_s3
-    @mock_sns
-    def test_backup_rds_databases_success(self):
-        """Test successful RDS database backup."""
-        # Create test RDS instance
-        rds = boto3.client('rds', region_name='us-east-1')
-        
-        rds.create_db_instance(
-            DBInstanceIdentifier='test-db',
-            DBInstanceClass='db.t3.micro',
-            Engine='mysql',
-            MasterUsername='admin',
-            MasterUserPassword='password123',
-            AllocatedStorage=20
-        )
-        
-        # Run backup
-        result = self.backup_manager.backup_rds_databases(['test-db'])
-        
-        # Verify results
-        assert len(result['success']) > 0
-        assert len(result['failed']) == 0
-        assert result['success'][0]['db_identifier'] == 'test-db'
-    
-    @mock_s3
-    @mock_sns
-    def test_backup_s3_buckets_success(self):
-        """Test successful S3 bucket backup."""
-        # Create test S3 bucket and objects
-        s3 = boto3.client('s3', region_name='us-east-1')
-        
-        test_bucket = 'test-source-bucket'
-        s3.create_bucket(Bucket=test_bucket)
-        s3.put_object(Bucket=test_bucket, Key='test-file.txt', Body=b'test content')
-        
-        # Run backup
-        result = self.backup_manager.backup_s3_buckets([test_bucket])
-        
-        # Verify results
-        assert len(result['success']) > 0
-        assert len(result['failed']) == 0
-        assert result['success'][0]['bucket_name'] == test_bucket
-        assert result['success'][0]['objects_backed_up'] == 1
-    
-    @mock_ec2
-    @mock_s3
-    @mock_sns
-    def test_cleanup_old_backups(self):
-        """Test cleanup of old backups."""
-        # Create old snapshot (simulate by creating and then modifying tags)
-        volume_response = self.ec2.create_volume(
-            Size=8,
-            AvailabilityZone='us-east-1a'
-        )
-        volume_id = volume_response['VolumeId']
-        
-        snapshot_response = self.ec2.create_snapshot(
-            VolumeId=volume_id,
-            Description='Test old snapshot'
-        )
-        snapshot_id = snapshot_response['SnapshotId']
-        
-        # Tag as automated backup
-        self.ec2.create_tags(
-            Resources=[snapshot_id],
-            Tags=[
-                {'Key': 'AutomatedBackup', 'Value': 'true'},
-                {'Key': 'BackupDate', 'Value': (datetime.now() - timedelta(days=10)).isoformat()}
-            ]
-        )
-        
-        # Run cleanup
-        result = self.backup_manager.cleanup_old_backups()
-        
-        # Verify cleanup occurred
-        assert isinstance(result['ec2_snapshots_deleted'], int)
-    
-    @mock_ec2
-    @mock_rds
-    @mock_s3
-    @mock_sns
-    def test_run_full_backup(self):
-        """Test complete backup pipeline execution."""
-        # Run full backup
-        result = self.backup_manager.run_full_backup()
-        
-        # Verify structure
-        assert 'timestamp' in result
-        assert 'ec2_results' in result
-        assert 'rds_results' in result
-        assert 's3_results' in result
-        assert 'cleanup_results' in result
-        assert 'summary' in result
-        
-        # Verify summary
-        assert 'total_successful_backups' in result['summary']
-        assert 'total_failed_backups' in result['summary']
-        assert 'backup_status' in result['summary']
+def ec2_instance(
+    instance_id: str,
+    volume_ids: list[str],
+    state: str = "running",
+) -> dict:
+    """Build the subset of an EC2 instance response used by BackupManager."""
+    return {
+        "InstanceId": instance_id,
+        "State": {"Name": state},
+        "BlockDeviceMappings": [
+            {"Ebs": {"VolumeId": volume_id}}
+            for volume_id in volume_ids
+        ],
+    }
 
 
-class TestRestoreManager:
-    """Test cases for RestoreManager class."""
-    
-    @mock_ec2
-    @mock_rds
-    @mock_s3
-    def setup_method(self):
-        """Set up test environment before each test."""
-        os.environ['AWS_REGION'] = 'us-east-1'
-        self.restore_manager = RestoreManager()
-        
-        # Set up EC2 client
-        self.ec2 = boto3.client('ec2', region_name='us-east-1')
-    
-    @mock_ec2
-    def test_list_available_backups_ec2(self):
-        """Test listing available EC2 backups."""
-        # Create test snapshot
-        volume_response = self.ec2.create_volume(
-            Size=8,
-            AvailabilityZone='us-east-1a'
-        )
-        volume_id = volume_response['VolumeId']
-        
-        snapshot_response = self.ec2.create_snapshot(
-            VolumeId=volume_id,
-            Description='Test backup snapshot'
-        )
-        snapshot_id = snapshot_response['SnapshotId']
-        
-        # Tag as automated backup
-        self.ec2.create_tags(
-            Resources=[snapshot_id],
-            Tags=[{'Key': 'AutomatedBackup', 'Value': 'true'}]
-        )
-        
-        # List backups
-        result = self.restore_manager.list_available_backups('ec2')
-        
-        # Verify results
-        assert result['success'] is True
-        assert 'ec2' in result['backups']
-        assert len(result['backups']['ec2']) > 0
-        assert result['backups']['ec2'][0]['snapshot_id'] == snapshot_id
-    
-    @mock_rds
-    def test_list_available_backups_rds(self):
-        """Test listing available RDS backups."""
-        # Create test RDS snapshot
-        rds = boto3.client('rds', region_name='us-east-1')
-        
-        # Create DB instance first
-        rds.create_db_instance(
-            DBInstanceIdentifier='test-db',
-            DBInstanceClass='db.t3.micro',
-            Engine='mysql',
-            MasterUsername='admin',
-            MasterUserPassword='password123',
-            AllocatedStorage=20
-        )
-        
-        # Create snapshot
-        rds.create_db_snapshot(
-            DBSnapshotIdentifier='test-snapshot',
-            DBInstanceIdentifier='test-db',
-            Tags=[{'Key': 'AutomatedBackup', 'Value': 'true'}]
-        )
-        
-        # List backups
-        result = self.restore_manager.list_available_backups('rds')
-        
-        # Verify results
-        assert result['success'] is True
-        assert 'rds' in result['backups']
-        assert len(result['backups']['rds']) > 0
-        assert result['backups']['rds'][0]['snapshot_id'] == 'test-snapshot'
-    
-    @mock_ec2
-    def test_validate_backup_integrity_ec2(self):
-        """Test EC2 backup integrity validation."""
-        # Create test snapshot
-        volume_response = self.ec2.create_volume(
-            Size=8,
-            AvailabilityZone='us-east-1a'
-        )
-        volume_id = volume_response['VolumeId']
-        
-        snapshot_response = self.ec2.create_snapshot(
-            VolumeId=volume_id,
-            Description='Test validation snapshot'
-        )
-        snapshot_id = snapshot_response['SnapshotId']
-        
-        # Validate backup
-        result = self.restore_manager.validate_backup_integrity('ec2', snapshot_id)
-        
-        # Verify validation
-        assert 'valid' in result
-        assert 'state' in result
-    
-    @mock_rds
-    def test_validate_backup_integrity_rds(self):
-        """Test RDS backup integrity validation."""
-        # Create test RDS snapshot
-        rds = boto3.client('rds', region_name='us-east-1')
-        
-        # Create DB instance first
-        rds.create_db_instance(
-            DBInstanceIdentifier='test-db',
-            DBInstanceClass='db.t3.micro',
-            Engine='mysql',
-            MasterUsername='admin',
-            MasterUserPassword='password123',
-            AllocatedStorage=20
-        )
-        
-        # Create snapshot
-        rds.create_db_snapshot(
-            DBSnapshotIdentifier='test-validation-snapshot',
-            DBInstanceIdentifier='test-db'
-        )
-        
-        # Validate backup
-        result = self.restore_manager.validate_backup_integrity('rds', 'test-validation-snapshot')
-        
-        # Verify validation
-        assert 'valid' in result
-        assert 'status' in result
+def describe_response(*instances: dict) -> dict:
+    return {"Reservations": [{"Instances": list(instances)}]}
 
 
-class TestIntegration:
-    """Integration tests for the complete backup and restore workflow."""
-    
-    @mock_ec2
-    @mock_s3
-    @mock_sns
-    def test_backup_and_restore_workflow(self):
-        """Test complete backup and restore workflow."""
-        # Set up environment
-        os.environ['AWS_REGION'] = 'us-east-1'
-        os.environ['BACKUP_BUCKET'] = 'test-backup-bucket'
-        
-        backup_manager = BackupManager()
-        restore_manager = RestoreManager()
-        
-        # Create test EC2 instance
-        ec2 = boto3.client('ec2', region_name='us-east-1')
-        
-        # Create VPC and subnet
-        vpc = ec2.create_vpc(CidrBlock='10.0.0.0/16')
-        subnet = ec2.create_subnet(
-            VpcId=vpc['Vpc']['VpcId'],
-            CidrBlock='10.0.1.0/24'
-        )
-        
-        # Create test instance
-        response = ec2.run_instances(
-            ImageId='ami-12345678',
-            MinCount=1,
-            MaxCount=1,
-            InstanceType='t2.micro',
-            SubnetId=subnet['Subnet']['SubnetId']
-        )
-        instance_id = response['Instances'][0]['InstanceId']
-        
-        # Perform backup
-        backup_result = backup_manager.backup_ec2_instances([instance_id])
-        assert len(backup_result['success']) > 0
-        
-        snapshot_id = backup_result['success'][0]['snapshot_id']
-        
-        # List available backups
-        backups = restore_manager.list_available_backups('ec2')
-        assert backups['success'] is True
-        assert len(backups['backups']['ec2']) > 0
-        
-        # Validate backup integrity
-        validation = restore_manager.validate_backup_integrity('ec2', snapshot_id)
-        assert 'valid' in validation
+def snapshot(
+    snapshot_id: str,
+    age_days: int,
+    automated: bool = True,
+) -> dict:
+    tags = []
+    if automated:
+        tags.append({"Key": "AutomatedBackup", "Value": "true"})
+
+    return {
+        "SnapshotId": snapshot_id,
+        "StartTime": datetime.now(timezone.utc) - timedelta(days=age_days),
+        "Tags": tags,
+    }
 
 
-if __name__ == "__main__":
-    # Run tests
-    pytest.main([__file__, "-v"])
+@pytest.fixture
+def manager() -> BackupManager:
+    """Construct a manager with isolated AWS clients and no network access."""
+    backup_manager = BackupManager.__new__(BackupManager)
+    backup_manager.region = "us-east-1"
+    backup_manager.retention_days = 30
+    backup_manager.sns_topic_arn = (
+        "arn:aws:sns:us-east-1:111122223333:backup-alerts"
+    )
+    backup_manager.ec2 = Mock()
+    backup_manager.rds = Mock()
+    backup_manager.s3 = Mock()
+    backup_manager.sns = Mock()
+    backup_manager.cloudwatch = Mock()
+    return backup_manager
+
+
+def metric_values(manager: BackupManager) -> dict[str, float]:
+    return {
+        metric_call.kwargs["MetricData"][0]["MetricName"]:
+            metric_call.kwargs["MetricData"][0]["Value"]
+        for metric_call in manager.cloudwatch.put_metric_data.call_args_list
+    }
+
+
+def test_backup_discovery_uses_tag_policy_and_supported_states(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-running", ["vol-running"]),
+        ec2_instance("i-stopped", ["vol-stopped"], state="stopped"),
+    )
+    manager.ec2.create_snapshot.side_effect = [
+        {"SnapshotId": "snap-running"},
+        {"SnapshotId": "snap-stopped"},
+    ]
+
+    result = manager.backup_ec2_instances()
+
+    manager.ec2.describe_instances.assert_called_once_with(Filters=[
+        {"Name": "tag:backup", "Values": ["true"]},
+        {
+            "Name": "instance-state-name",
+            "Values": ["running", "stopped"],
+        },
+    ])
+    assert [item["instance_id"] for item in result["success"]] == [
+        "i-running",
+        "i-stopped",
+    ]
+    assert result["failed"] == []
+    assert metric_values(manager) == {
+        "InstancesMatched": 2,
+        "SnapshotsCreated": 2,
+        "SnapshotsFailed": 0,
+    }
+
+
+def test_empty_discovery_is_a_successful_noop(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response()
+
+    result = manager.backup_ec2_instances()
+
+    assert result == {"success": [], "failed": []}
+    manager.ec2.create_snapshot.assert_not_called()
+    assert metric_values(manager) == {
+        "InstancesMatched": 0,
+        "SnapshotsCreated": 0,
+        "SnapshotsFailed": 0,
+    }
+    assert manager.sns.publish.call_args.kwargs["Subject"] == (
+        "[OK] EC2 Backup Completed"
+    )
+
+
+def test_all_attached_volumes_are_attempted(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-multi", ["vol-one", "vol-two"]),
+    )
+    manager.ec2.create_snapshot.side_effect = [
+        {"SnapshotId": "snap-one"},
+        {"SnapshotId": "snap-two"},
+    ]
+
+    result = manager.backup_ec2_instances()
+
+    assert [item["volume_id"] for item in result["success"]] == [
+        "vol-one",
+        "vol-two",
+    ]
+    assert manager.ec2.create_snapshot.call_count == 2
+
+
+def test_one_volume_failure_does_not_stop_the_next_volume(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-partial", ["vol-failed", "vol-healthy"]),
+    )
+    manager.ec2.create_snapshot.side_effect = [
+        RuntimeError("injected snapshot failure"),
+        {"SnapshotId": "snap-healthy"},
+    ]
+
+    result = manager.backup_ec2_instances()
+
+    assert manager.ec2.create_snapshot.call_count == 2
+    assert result["success"] == [{
+        "instance_id": "i-partial",
+        "volume_id": "vol-healthy",
+        "snapshot_id": "snap-healthy",
+    }]
+    assert result["failed"] == [{
+        "instance_id": "i-partial",
+        "volume_id": "vol-failed",
+        "error": "injected snapshot failure",
+    }]
+    assert manager.sns.publish.call_args.kwargs["Subject"] == (
+        "[ALERT] EC2 Backup Partial Failure"
+    )
+
+
+def test_snapshot_description_and_tags_follow_platform_standard(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-tagged", ["vol-tagged"]),
+    )
+    manager.ec2.create_snapshot.return_value = {"SnapshotId": "snap-tagged"}
+
+    manager.backup_ec2_instances()
+
+    create_request = manager.ec2.create_snapshot.call_args.kwargs
+    create_request["Description"].encode("ascii")
+    tags = {
+        item["Key"]: item["Value"]
+        for item in create_request["TagSpecifications"][0]["Tags"]
+    }
+
+    assert set(tags) == {
+        "Name",
+        "InstanceId",
+        "VolumeId",
+        "BackupDate",
+        "AutomatedBackup",
+        "BackupFrequency",
+        "RetentionDays",
+        "ManagedBy",
+    }
+    assert tags["Name"] == "backup-i-tagged-vol-tagged"
+    assert tags["InstanceId"] == "i-tagged"
+    assert tags["VolumeId"] == "vol-tagged"
+    assert tags["AutomatedBackup"] == "true"
+    assert tags["BackupFrequency"] == "daily"
+    assert tags["RetentionDays"] == "30"
+    assert tags["ManagedBy"] == "aws-backup-operations-platform"
+    datetime.fromisoformat(tags["BackupDate"])
+
+
+def test_metric_failure_does_not_fail_snapshot_creation(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-metric", ["vol-metric"]),
+    )
+    manager.ec2.create_snapshot.return_value = {"SnapshotId": "snap-metric"}
+    manager.cloudwatch.put_metric_data.side_effect = PermissionError(
+        "metrics denied"
+    )
+
+    result = manager.backup_ec2_instances()
+
+    assert len(result["success"]) == 1
+    assert result["failed"] == []
+    assert manager.cloudwatch.put_metric_data.call_count == 3
+
+
+def test_sns_failure_does_not_fail_snapshot_creation(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-sns", ["vol-sns"]),
+    )
+    manager.ec2.create_snapshot.return_value = {"SnapshotId": "snap-sns"}
+    manager.sns.publish.side_effect = PermissionError("SNS denied")
+
+    result = manager.backup_ec2_instances()
+
+    assert len(result["success"]) == 1
+    assert result["failed"] == []
+
+
+def test_execution_failure_sends_critical_notification(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_instances.side_effect = RuntimeError(
+        "discovery failed"
+    )
+
+    result = manager.backup_ec2_instances()
+
+    assert result["success"] == []
+    assert result["failed"] == [{"error": "discovery failed"}]
+    assert manager.sns.publish.call_args.kwargs["Subject"] == (
+        "[CRITICAL] EC2 Backup Execution Failed"
+    )
+
+
+def test_recent_managed_snapshot_is_not_deleted(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_snapshots.return_value = {
+        "Snapshots": [snapshot("snap-recent", age_days=1)],
+    }
+
+    result = manager.cleanup_old_backups()
+
+    assert result == {"ec2_snapshots_deleted": 0}
+    manager.ec2.delete_snapshot.assert_not_called()
+    assert metric_values(manager)["SnapshotsDeleted"] == 0
+
+
+def test_expired_managed_snapshot_is_deleted(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_snapshots.return_value = {
+        "Snapshots": [snapshot("snap-expired", age_days=31)],
+    }
+
+    result = manager.cleanup_old_backups()
+
+    assert result == {"ec2_snapshots_deleted": 1}
+    manager.ec2.delete_snapshot.assert_called_once_with(
+        SnapshotId="snap-expired"
+    )
+    assert manager.sns.publish.call_args.kwargs["Subject"] == (
+        "[OK] Retention Cleanup Completed"
+    )
+
+
+def test_unmanaged_snapshot_is_never_deleted(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_snapshots.return_value = {
+        "Snapshots": [
+            snapshot("snap-unmanaged", age_days=90, automated=False),
+        ],
+    }
+
+    result = manager.cleanup_old_backups()
+
+    assert result == {"ec2_snapshots_deleted": 0}
+    manager.ec2.delete_snapshot.assert_not_called()
+
+
+def test_active_cleanup_does_not_call_rds(
+    manager: BackupManager,
+) -> None:
+    manager.ec2.describe_snapshots.return_value = {"Snapshots": []}
+
+    manager.cleanup_old_backups()
+
+    manager.rds.describe_db_snapshots.assert_not_called()
+
+
+def test_configured_bucket_avoids_unnecessary_sts_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BACKUP_BUCKET", "configured-backup-bucket")
+    client_factory = Mock(return_value=Mock())
+    account_lookup = Mock(
+        side_effect=AssertionError("STS should not be called")
+    )
+    monkeypatch.setattr("backup_manager.boto3.client", client_factory)
+    monkeypatch.setattr(BackupManager, "_get_account_id", account_lookup)
+
+    manager = BackupManager()
+
+    assert manager.backup_bucket == "configured-backup-bucket"
+    account_lookup.assert_not_called()

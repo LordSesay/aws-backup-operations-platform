@@ -74,13 +74,22 @@ resource "aws_iam_role_policy" "backup_lambda_policy" {
         Action = [
           "sns:Publish"
         ]
-        Resource = var.sns_topic_arn != "" ? var.sns_topic_arn : "*"
+        Resource = aws_sns_topic.backup_alerts.arn
       },
+
       {
         Sid    = "STSAccess"
         Effect = "Allow"
         Action = [
           "sts:GetCallerIdentity"
+        ]
+        Resource = "*"
+      },
+      {
+        Sid    = "CloudWatchMetricsAccess"
+        Effect = "Allow"
+        Action = [
+          "cloudwatch:PutMetricData"
         ]
         Resource = "*"
       }

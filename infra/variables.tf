@@ -20,10 +20,9 @@ variable "backup_bucket" {
   }
 }
 
-variable "sns_topic_arn" {
-  description = "SNS topic ARN for backup notifications"
+variable "alert_email" {
+  description = "Email address for backup alert notifications"
   type        = string
-  default     = ""
 }
 
 variable "backup_retention_days" {

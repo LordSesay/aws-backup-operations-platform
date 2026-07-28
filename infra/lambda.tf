@@ -19,7 +19,7 @@ resource "aws_lambda_function" "backup_lambda" {
   environment {
     variables = {
       BACKUP_BUCKET         = var.backup_bucket
-      SNS_TOPIC_ARN         = var.sns_topic_arn
+      SNS_TOPIC_ARN         = aws_sns_topic.backup_alerts.arn
       BACKUP_RETENTION_DAYS = tostring(var.backup_retention_days)
     }
   }

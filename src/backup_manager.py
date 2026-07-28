@@ -27,8 +27,11 @@ class BackupManager:
         self.rds = boto3.client('rds', region_name=self.region)
         self.s3 = boto3.client('s3', region_name=self.region)
         self.sns = boto3.client('sns', region_name=self.region)
+        self.cloudwatch = boto3.client('cloudwatch', region_name=self.region)
 
-        self.backup_bucket = os.getenv('BACKUP_BUCKET', f'aws-backup-pipeline-{self._get_account_id()}')
+        self.backup_bucket = os.getenv('BACKUP_BUCKET')
+        if not self.backup_bucket:
+            self.backup_bucket = f'aws-backup-pipeline-{self._get_account_id()}'
         self.sns_topic_arn = os.getenv('SNS_TOPIC_ARN')
         self.retention_days = int(os.getenv('BACKUP_RETENTION_DAYS', '30'))
 
@@ -44,8 +47,8 @@ class BackupManager:
         Create EBS snapshots for EC2 instances.
 
         If no instance_ids provided, discovers instances tagged backup=true.
-        Each snapshot is tagged with instance ID, volume ID, backup date,
-        and an AutomatedBackup flag for retention cleanup.
+        A failure on one volume does not prevent other eligible volumes from
+        being processed.
         """
         results = {'success': [], 'failed': []}
 
@@ -67,23 +70,33 @@ class BackupManager:
             for instance in all_instances:
                 instance_id = instance['InstanceId']
                 logger.info(f"Processing instance: {instance_id}")
-                try:
-                    for block_device in instance.get('BlockDeviceMappings', []):
-                        volume_id = block_device['Ebs']['VolumeId']
-                        now = datetime.now()
+                for block_device in instance.get('BlockDeviceMappings', []):
+                    volume_id = block_device['Ebs']['VolumeId']
+                    now = datetime.now()
+                    snapshot_tags = [
+                        {'Key': 'Name', 'Value': f'backup-{instance_id}-{volume_id}'},
+                        {'Key': 'InstanceId', 'Value': instance_id},
+                        {'Key': 'VolumeId', 'Value': volume_id},
+                        {'Key': 'BackupDate', 'Value': now.isoformat()},
+                        {'Key': 'AutomatedBackup', 'Value': 'true'},
+                        {'Key': 'BackupFrequency', 'Value': 'daily'},
+                        {'Key': 'RetentionDays', 'Value': str(self.retention_days)},
+                        {
+                            'Key': 'ManagedBy',
+                            'Value': 'aws-backup-operations-platform'
+                        }
+                    ]
 
+                    try:
                         snapshot = self.ec2.create_snapshot(
                             VolumeId=volume_id,
-                            Description=f'Automated backup — {instance_id} — {now.isoformat()}',
+                            Description=(
+                                f"Automated backup for {instance_id} "
+                                f"at {now.isoformat()}"
+                            ),
                             TagSpecifications=[{
                                 'ResourceType': 'snapshot',
-                                'Tags': [
-                                    {'Key': 'Name', 'Value': f'backup-{instance_id}-{volume_id}'},
-                                    {'Key': 'InstanceId', 'Value': instance_id},
-                                    {'Key': 'VolumeId', 'Value': volume_id},
-                                    {'Key': 'BackupDate', 'Value': now.isoformat()},
-                                    {'Key': 'AutomatedBackup', 'Value': 'true'},
-                                ]
+                                'Tags': snapshot_tags
                             }]
                         )
 
@@ -94,29 +107,72 @@ class BackupManager:
                         })
                         logger.info(f"Snapshot {snapshot['SnapshotId']} created for {instance_id}/{volume_id}")
 
-                except Exception as e:
-                    logger.error(f"Failed to backup {instance_id}: {e}")
-                    results['failed'].append({'instance_id': instance_id, 'error': str(e)})
+                    except Exception as exc:
+                        logger.exception(
+                            "Snapshot creation failed: instance=%s volume=%s",
+                            instance_id,
+                            volume_id
+                        )
+                        results['failed'].append({
+                            'instance_id': instance_id,
+                            'volume_id': volume_id,
+                            'error': str(exc)
+                        })
 
-            self._send_notification(
-                f"EC2 Backup: {len(results['success'])} snapshots created, {len(results['failed'])} failed"
+            # ── Publish custom CloudWatch metrics ────────────
+            success_count = len(results['success'])
+            failure_count = len(results['failed'])
+            status = "PARTIAL_FAILURE" if failure_count > 0 else "SUCCESS"
+
+            self._put_metric("InstancesMatched", len(all_instances))
+            self._put_metric("SnapshotsCreated", success_count)
+            self._put_metric("SnapshotsFailed", failure_count)
+
+            message = (
+                "EC2 Backup Summary\n\n"
+                f"Status: {status}\n"
+                f"Instances Matched: {len(all_instances)}\n"
+                f"Snapshots Created: {success_count}\n"
+                f"Snapshots Failed: {failure_count}\n"
+                f"Region: {self.region}\n"
+                f"Timestamp: {datetime.now().isoformat()}"
             )
 
-        except Exception as e:
-            logger.error(f"EC2 backup operation failed: {e}")
-            results['failed'].append({'error': str(e)})
+            if failure_count > 0:
+                self._send_notification(
+                    message,
+                    subject="[ALERT] EC2 Backup Partial Failure"
+                )
+            else:
+                self._send_notification(
+                    message,
+                    subject="[OK] EC2 Backup Completed"
+                )
+
+        except Exception as exc:
+            logger.exception("EC2 backup operation failed")
+            results['failed'].append({'error': str(exc)})
+            self._put_metric("SnapshotsFailed", 1)
+            self._send_notification(
+                (
+                    "EC2 Backup Execution Failed\n\n"
+                    f"Error: {exc}\n"
+                    f"Region: {self.region}\n"
+                    f"Timestamp: {datetime.now().isoformat()}"
+                ),
+                subject="[CRITICAL] EC2 Backup Execution Failed"
+            )
 
         return results
 
     # ── Retention Cleanup ────────────────────────────────────────────
 
-    def cleanup_old_backups(self) -> Dict:
-        """Delete automated snapshots older than the retention period."""
-        results = {'ec2_snapshots_deleted': 0, 'rds_snapshots_deleted': 0, 's3_objects_deleted': 0}
+    def cleanup_ec2_snapshots(self) -> Dict:
+        """Delete automated EBS snapshots older than the retention period."""
+        results = {'ec2_snapshots_deleted': 0}
         cutoff = datetime.now() - timedelta(days=self.retention_days)
 
         try:
-            # EC2 snapshot cleanup
             snapshots = self.ec2.describe_snapshots(OwnerIds=['self'])
             for snap in snapshots['Snapshots']:
                 tags = {t['Key']: t['Value'] for t in snap.get('Tags', [])}
@@ -126,7 +182,34 @@ class BackupManager:
                     results['ec2_snapshots_deleted'] += 1
                     logger.info(f"Deleted expired snapshot: {snap['SnapshotId']}")
 
-            # RDS snapshot cleanup (expansion)
+            self._put_metric(
+                "SnapshotsDeleted",
+                results['ec2_snapshots_deleted']
+            )
+            self._send_notification(
+                (
+                    "Retention Cleanup Summary\n\n"
+                    "Status: SUCCESS\n"
+                    f"Snapshots Deleted: {results['ec2_snapshots_deleted']}\n"
+                    f"Retention Days: {self.retention_days}\n"
+                    f"Region: {self.region}\n"
+                    f"Timestamp: {datetime.now().isoformat()}"
+                ),
+                subject="[OK] Retention Cleanup Completed"
+            )
+            logger.info(f"EC2 cleanup complete: {results}")
+
+        except Exception:
+            logger.exception("EC2 snapshot cleanup failed")
+
+        return results
+
+    def cleanup_rds_snapshots(self) -> Dict:
+        """Delete automated RDS snapshots (disabled expansion workflow)."""
+        results = {'rds_snapshots_deleted': 0}
+        cutoff = datetime.now() - timedelta(days=self.retention_days)
+
+        try:
             rds_snapshots = self.rds.describe_db_snapshots(SnapshotType='manual')
             for snap in rds_snapshots['DBSnapshots']:
                 tags = {t['Key']: t['Value'] for t in snap.get('TagList', [])}
@@ -136,12 +219,16 @@ class BackupManager:
                     results['rds_snapshots_deleted'] += 1
                     logger.info(f"Deleted expired RDS snapshot: {snap['DBSnapshotIdentifier']}")
 
-            logger.info(f"Cleanup complete: {results}")
+            logger.info(f"RDS cleanup complete: {results}")
 
-        except Exception as e:
-            logger.error(f"Cleanup failed: {e}")
+        except Exception:
+            logger.exception("RDS snapshot cleanup failed")
 
         return results
+
+    def cleanup_old_backups(self) -> Dict:
+        """Run the active EC2-only retention cleanup workflow."""
+        return self.cleanup_ec2_snapshots()
 
     # ── Expansion: RDS Backup ────────────────────────────────────────
 
@@ -308,14 +395,37 @@ class BackupManager:
             )
             logger.info(f"Created backup bucket: {self.backup_bucket}")
 
-    def _send_notification(self, message: str):
-        if self.sns_topic_arn:
-            try:
-                self.sns.publish(
-                    TopicArn=self.sns_topic_arn,
-                    Message=message,
-                    Subject='AWS Backup Pipeline Notification'
-                )
-                logger.info(f"Notification sent: {message}")
-            except Exception as e:
-                logger.error(f"Failed to send notification: {e}")
+    def _put_metric(self, metric_name: str, value: float) -> None:
+        try:
+            self.cloudwatch.put_metric_data(
+                Namespace="AWSBackupOperationsPlatform",
+                MetricData=[{
+                    "MetricName": metric_name,
+                    "Value": value,
+                    "Unit": "Count"
+                }]
+            )
+        except Exception:
+            logger.exception(
+                "Metric publish failed: metric=%s",
+                metric_name
+            )
+
+    def _send_notification(
+        self,
+        message: str,
+        subject: str = "AWS Backup Operations Platform"
+    ) -> None:
+        if not self.sns_topic_arn:
+            logger.warning("SNS topic ARN is not configured; notification skipped")
+            return
+
+        try:
+            self.sns.publish(
+                TopicArn=self.sns_topic_arn,
+                Message=message,
+                Subject=subject
+            )
+            logger.info("Notification sent: subject=%s", subject)
+        except Exception:
+            logger.exception("Notification delivery failed")
