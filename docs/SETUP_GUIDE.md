@@ -1,3 +1,5 @@
+> Evidence boundary (2026-09-14): This document is design/setup reference, not proof of deployment or recovery. RDS/S3 are expansion tracks. See [the current-state audit](current-state-audit-2026-09-14.md) for test results, historical artifacts, and unverified claims.
+
 # AWS Data Backup Pipeline - Complete Setup Guide
 
 ## 🚀 Quick Start (5 Minutes)
@@ -13,8 +15,8 @@
 
 ```bash
 # Clone the repository
-git clone https://github.com/LordSesay/aws-data-backup-pipeline.git
-cd aws-data-backup-pipeline
+git clone https://github.com/LordSesay/aws-backup-operations-platform.git
+cd aws-backup-operations-platform
 
 # Install dependencies
 pip install -r requirements.txt

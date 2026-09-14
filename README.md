@@ -1,259 +1,103 @@
-# AWS Smart Backup Pipeline
+# AWS Backup Operations Platform
 
-## Problem
+An event-driven AWS backup operations platform focused first on reliable EC2/EBS backup, retention, failure handling, and restore readiness.
 
-Businesses lose money and operational continuity when critical EC2-hosted workloads are not backed up consistently, tagged clearly, or cleaned up intelligently.
+This flagship addresses inconsistent backups, unmanaged snapshot retention, and failures that otherwise go unnoticed. RDS and S3 are expansion tracks. Implementation is distinguished from test coverage and observed recovery throughout this document.
 
-Manual snapshot management is error-prone, expensive when forgotten, and invisible when it fails.
+## Implemented
 
----
+- **EC2/EBS backup:** discovers running or stopped instances tagged `backup=true`, requests snapshots for attached EBS volumes, and tags them with instance, volume, date, retention, and platform metadata. A volume failure does not stop subsequent volumes.
+- **Retention:** the current working tree deletes expired snapshots only when both `AutomatedBackup=true` and `ManagedBy=aws-backup-operations-platform` match. Retention uses the configured global day threshold, not each snapshot's `RetentionDays` tag.
+- **Notifications and metrics:** SNS success, partial-failure, and execution-failure paths; custom CloudWatch count publishing; logging. These code paths do not establish alert delivery or operational monitoring in AWS.
+- **Lambda routing:** `ec2` (default, including unknown types), `cleanup`, and expansion routes `rds`, `s3`, and `full`. The packaged handler is `lambda_handler.lambda_handler`. `full` invokes expansion modules too.
+- **Terraform definitions:** Lambda, EventBridge rules/targets/permissions, IAM, and SNS. EC2 and cleanup schedules are enabled in configuration; RDS and S3 schedules are disabled. A local, untracked validation-target definition is also present.
+- **Restore logic:** EC2 snapshot-to-AMI registration and instance launch, backup listing, and snapshot-state checks. This is restore readiness code, not verified recovery. RDS and S3 restore methods are unverified expansion code.
+- **Status tooling:** `scripts/check_backup_status.py` implements operational queries; its output was not exercised against AWS in this audit.
 
-## Solution
+```text
+EventBridge schedule -> Lambda -> tagged EC2 discovery -> EBS snapshot requests
+                             |-> retention cleanup
+                             |-> SNS publication / CloudWatch metrics and logs
 
-An event-driven AWS backup system that protects tagged EC2 workloads from data loss through:
-
-- Automated EBS snapshots
-- Retention-based cleanup
-- Failure alerting
-- Operational monitoring
-
-The architecture is designed to expand into broader backup coverage for RDS and S3-based redundancy as the platform matures.
-
----
-
-## Architecture
-
-
-```
-EventBridge (cron schedule)
-       │
-       ▼
-Lambda Backup Function
-       │
-       ├──▶ Discover EC2 instances tagged backup=true
-       │
-       ├──▶ Create EBS snapshots with metadata tags
-       │         • InstanceId
-       │         • VolumeId
-       │         • BackupDate
-       │         • RetentionClass
-       │
-       ├──▶ Delete expired snapshots (retention policy)
-       │
-       ├──▶ SNS alerts (success / failure)
-       │
-       └──▶ CloudWatch logs + metrics
+Separate RestoreManager -> snapshot -> AMI -> instance launch
+                                           (data recovery not yet verified)
 ```
 
-![AWS Backup Architecture](./docs/aws_backup_architecture_diagram.png)
+Snapshot creation success means the API returned a snapshot ID; the backup workflow does not wait for completion or verify data consistency. The restore path assumes a bootable x86_64 root snapshot and does not reconstruct a multi-volume instance.
 
----
-## How It Works
+## Tested
 
-1. **EventBridge** triggers the backup Lambda on a scheduled cron expression  
-2. **Lambda** queries EC2 for instances tagged `backup=true`  
-3. **EBS snapshots** are created for all attached volumes  
-4. Snapshots are **tagged with metadata** (instance ID, volume ID, backup date)  
-5. A **cleanup process** deletes snapshots older than the retention threshold  
-6. **SNS** sends notifications on success or failure  
-7. **CloudWatch** captures logs and execution metrics  
+Audit date: **2026-09-14**. See the [dated evidence and limitations](docs/current-state-audit-2026-09-14.md).
 
----
+| Check | Observed result |
+|---|---|
+| Current pytest suite | **12 passed, 1 failed; 13 collected** |
+| `terraform -chdir=infra fmt -recursive` | Passed; no formatting changes reported |
+| `terraform -chdir=infra validate` | Passed using locally installed providers |
 
-## Features
+Tests use `unittest.mock` AWS clients, not live AWS or moto integration. They cover discovery filters, empty discovery, multiple volumes, partial failures, tagging, metric/SNS failure isolation, critical notifications, cleanup behavior, and avoiding unnecessary STS lookup.
 
-- ✅ Tag-driven EC2 instance discovery (`backup=true`)
-- ✅ Automated EBS snapshot creation with metadata tagging
-- ✅ Retention-based snapshot cleanup
-- ✅ EventBridge scheduled execution
-- ✅ SNS failure and completion alerts
-- ✅ CloudWatch logging and monitoring
-- ✅ Terraform-managed infrastructure
-- ✅ Disaster recovery restore workflows
+The failing expired-snapshot test predates the working-tree ownership hardening: its fixture omits `ManagedBy`, so cleanup correctly leaves it untouched under the current policy. The suite remains red; fixing the fixture and adding explicit foreign/missing-owner protection cases is remaining work. No tests currently prove restore behavior, Lambda routing, actual AWS permissions, snapshot completion, or recovery integrity.
 
----
+## Deployed / Observed
 
-## Expansion Modules (Secondary)
+**Current AWS deployment is not verified.** No AWS calls or infrastructure apply were performed during this audit.
 
-- RDS snapshot automation
-- S3 backup to centralized storage with lifecycle policies (Glacier → Deep Archive)
-- Cross-region replication (planned)
-- Compliance reporting (planned)
+Local artifacts support a narrower historical statement:
 
----
+- `response.json` records a successful handler response with one instance, volume, and snapshot ID. It lacks request provenance and completion/data checks.
+- `cleanup-response.json` records zero snapshots deleted; it does not prove deletion of an expired snapshot.
+- Local Terraform state at serial 209 contains **zero resources**; its backup at serial 184 contains **24 resource entries** (including data sources). This is historical state evidence, not a fresh AWS inventory.
 
-## Project Structure
+There is no checked-in restore drill, verified recovery time, CloudWatch observation, or SNS receipt establishing end-to-end recovery or production observability. Earlier deployment language has therefore been replaced with these explicit boundaries.
 
-```
-├── src/
-│   ├── backup_manager.py      # Core backup logic (EC2-primary, RDS/S3 secondary)
-│   ├── lambda_handler.py      # Lambda entry point with event routing
-│   └── restore_manager.py     # Disaster recovery restore workflows
-├── infra/
-│   ├── main.tf                # Terraform config
-│   ├── lambda.tf              # Lambda function resource
-│   ├── eventbridge.tf         # Scheduled triggers
-│   ├── iam.tf                 # Least-privilege IAM roles
-│   ├── variables.tf           # Configurable parameters
-│   └── outputs.tf             # Deployment outputs
-├── config/
-│   └── backup_schedule.json   # Schedule and resource filter config
-├── tests/
-│   ├── test_backup_pipeline.py  # Integration tests (moto)
-│   └── test_local.py            # Unit tests (mock-based)
-├── scripts/
-│   ├── deploy.sh              # Deployment automation
-│   └── check_backup_status.py # Operational status checker
-└── docs/
-    ├── ARCHITECTURE.md        # Detailed architecture documentation
-    ├── SETUP_GUIDE.md         # Step-by-step setup instructions
-    └── iam_policies.json      # IAM policy reference
-```
+## Remaining
 
+1. Reconcile cleanup tests with the current ownership policy and test protection of foreign or missing ownership tags.
+2. Add restore and Lambda routing coverage; address discovery pagination, snapshot completion checks, and cleanup failure reporting.
+3. Run a controlled EBS restore drill with known data, checksums, completion waits, recovery timing, and resource cleanup evidence.
+4. Verify actual deployment, IAM behavior, scheduled execution, metric ingestion, and SNS delivery. Define and exercise production alarms and failure handling.
+5. Develop RDS backup, S3 backup, cross-region replication, and compliance reporting as expansion tracks. Existing RDS/S3 methods do not establish supported production workflows.
 
----
+The next AWS exercise should be the controlled restore drill, after the cleanup test mismatch and a reviewable drill procedure are addressed. A data-volume drill should use volume restoration and inspection; the current AMI-based method is not a generic data-volume recovery tool.
 
-## Quick Start
+## Local setup and verification
 
-### Prerequisites
-
-- AWS CLI configured
-- Python 3.9+
-- Terraform >= 1.5
-
----
-
-### 1. Clone and Install
+Use Python 3.11+ (Terraform selects Python 3.11 for Lambda; this audit used Python 3.12.4) and Terraform >= 1.5.
 
 ```bash
-git clone https://github.com/LordSesay/aws-data-backup-pipeline.git
-cd aws-data-backup-pipeline
-pip install -r requirements.txt
-
-### 2. Configure Environment
-
-```bash
-cp .env.example .env
-# Edit .env with your AWS region, backup bucket, SNS topic ARN
-```
-
-### 3. Tag EC2 Instances for Backup
-
-```bash
-aws ec2 create-tags \
-    --resources i-0abc123def456 \
-    --tags Key=backup,Value=true
-```
-
-### 4. Deploy Infrastructure
-
-```bash
-cd infra
-terraform init
-terraform plan
-terraform apply
-```
-
-### 5. Test
-
-```bash
+git clone https://github.com/LordSesay/aws-backup-operations-platform.git
+cd aws-backup-operations-platform
+python -m venv .venv
+# Activate the virtual environment for your shell.
+python -m pip install -r requirements.txt
 python -m pytest tests/ -v
+terraform -chdir=infra init -backend=false
+terraform -chdir=infra fmt -check -recursive
+terraform -chdir=infra validate
 ```
 
-## Lambda Entry Point
+These Terraform checks do not deploy resources. For a later deployment, copy `infra/terraform.tfvars.example` to `infra/terraform.tfvars`, configure actual values, and review a fresh plan. The Lambda name default now matches the repository identity; existing installations should review name changes and resulting replacements before applying. Saved plans predate this audit and are not current review evidence.
 
-`src.lambda_handler.lambda_handler`
+| Configuration | Meaning |
+|---|---|
+| `AWS_REGION` | SDK region, default `us-east-1` |
+| `BACKUP_BUCKET` | Expansion bucket; when absent the manager derives a name using STS |
+| `SNS_TOPIC_ARN` | Notification destination; absent configuration skips publication |
+| `BACKUP_RETENTION_DAYS` | Global retention threshold, default 30 |
+| `enable_validation_target` | Required by the local validation-target definition; explicitly choose false unless preparing a drill |
 
-Supported event payloads:
+The code reads process environment variables; copying `.env.example` alone does not load them. Terraform supplies the configured bucket, SNS topic, and retention values to Lambda.
 
-```json
-{ "backup_type": "ec2" }
-{ "backup_type": "cleanup" }
-{ "backup_type": "rds" }
-{ "backup_type": "s3" }
-{ "backup_type": "full" }
-```
+## Source map
 
-Default (no payload or unknown type): runs EC2 backup.
+- `src/backup_manager.py`: primary backup/cleanup and expansion methods.
+- `src/restore_manager.py`: separate recovery orchestration and metadata checks.
+- `src/lambda_handler.py`: event routing.
+- `infra/`: infrastructure definitions; validation is not deployment evidence.
+- `tests/test_backup_pipeline.py`: current mocked behavior suite.
+- `docs/ARCHITECTURE.md` and `docs/SETUP_GUIDE.md`: design/reference material; consult the dated audit for current evidence.
 
-## Configuration
+IAM includes wildcard resource grants and is not demonstrated least privilege. The backup code does not enforce encryption for every source volume, and this Terraform configuration does not provision a CloudTrail trail. Security guarantees require separate verification.
 
-### Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `AWS_REGION` | Target AWS region | `us-east-1` |
-| `BACKUP_BUCKET` | S3 bucket for backup storage | `aws-backup-pipeline-{account-id}` |
-| `SNS_TOPIC_ARN` | SNS topic for alerts | Required |
-| `BACKUP_RETENTION_DAYS` | Days to retain snapshots | `30` |
-
-### Backup Schedule (EventBridge)
-
-| Job | Schedule | Description |
-|-----|----------|-------------|
-| EC2 Backup | `cron(0 2 * * ? *)` | Nightly EBS snapshots at 2 AM UTC |
-| Cleanup | `cron(0 4 * * ? *)` | Delete expired snapshots at 4 AM UTC |
-| RDS Backup | `cron(0 3 * * ? *)` | Nightly RDS snapshots (expansion) |
-| S3 Backup | `cron(0 1 * * ? *)` | Nightly S3 sync (expansion) |
-
-## Usage
-
-### Manual Backup Trigger
-
-```python
-from src.backup_manager import BackupManager
-
-backup = BackupManager()
-result = backup.backup_ec2_instances()  # discovers tagged instances
-```
-
-### Restore from Snapshot
-
-```python
-from src.restore_manager import RestoreManager
-
-restore = RestoreManager()
-restore.restore_ec2_from_snapshot('snap-0abc123def456')
-```
-
-## Business Value
-
-- **Reduces risk of data loss** — automated, scheduled, tag-scoped backups
-- **Improves recovery readiness** — restore workflows with validation
-- **Lowers manual overhead** — no human intervention for routine backups
-- **Controls storage costs** — retention cleanup removes expired snapshots
-- **Supports audit posture** — tagged snapshots, CloudWatch logs, SNS alerts
-
-## Security
-
-- IAM roles with least-privilege access
-- Encryption at rest for all EBS snapshots
-- CloudTrail integration for audit trails
-- SNS alerting on failures
-
-## Testing
-
-```bash
-# Full test suite
-python -m pytest tests/ -v
-
-# Local mock-based tests (no AWS credentials needed)
-python tests/test_local.py
-```
-## Deployment Status
-
-Phase 1 infrastructure has been deployed successfully using Terraform.
-
-Active components:
-- AWS Lambda backup function
-- EventBridge EC2 backup schedule
-- EventBridge cleanup schedule
-- IAM execution role and policies
-
-Expansion components defined but currently disabled:
-- RDS backup schedule
-- S3 backup schedule
-
-## License
-
-MIT License — see [LICENSE](LICENSE)
+MIT License — see [LICENSE](LICENSE).

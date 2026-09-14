@@ -1,5 +1,6 @@
 aws_region            = "us-east-1"
 backup_bucket         = "your-unique-backup-bucket-name"
-lambda_function_name  = "aws-data-backup-pipeline"
+lambda_function_name  = "aws-backup-operations-platform"
 backup_retention_days = 30
 alert_email           = "your-email@example.com"
+enable_validation_target = false

@@ -173,14 +173,31 @@ class BackupManager:
         cutoff = datetime.now() - timedelta(days=self.retention_days)
 
         try:
-            snapshots = self.ec2.describe_snapshots(OwnerIds=['self'])
-            for snap in snapshots['Snapshots']:
-                tags = {t['Key']: t['Value'] for t in snap.get('Tags', [])}
-                if (tags.get('AutomatedBackup') == 'true' and
-                        snap['StartTime'].replace(tzinfo=None) < cutoff):
-                    self.ec2.delete_snapshot(SnapshotId=snap['SnapshotId'])
-                    results['ec2_snapshots_deleted'] += 1
-                    logger.info(f"Deleted expired snapshot: {snap['SnapshotId']}")
+            snapshots = self.ec2.describe_snapshots(OwnerIds=["self"])
+            for snap in snapshots["Snapshots"]:
+                tags = {
+                    tag["Key"]: tag["Value"]
+                    for tag in snap.get("Tags", [])
+                }
+
+                is_platform_managed = (
+                    tags.get("AutomatedBackup") == "true"
+                    and tags.get("ManagedBy") == "aws-backup-operations-platform"
+                )
+
+                is_expired = (
+                    snap["StartTime"].replace(tzinfo=None) < cutoff
+                )
+
+                if is_platform_managed and is_expired:
+                    self.ec2.delete_snapshot(
+                        SnapshotId=snap["SnapshotId"]
+                    )
+                    results["ec2_snapshots_deleted"] += 1
+                    logger.info(
+                        "Deleted expired platform snapshot: %s",
+                        snap["SnapshotId"]
+                    )
 
             self._put_metric(
                 "SnapshotsDeleted",

@@ -7,7 +7,7 @@ variable "aws_region" {
 variable "lambda_function_name" {
   description = "Name of the backup Lambda function"
   type        = string
-  default     = "aws-data-backup-pipeline"
+  default     = "aws-backup-operations-platform"
 }
 
 variable "backup_bucket" {

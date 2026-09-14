@@ -1,3 +1,5 @@
+> Evidence boundary (2026-09-14): This document is design/setup reference, not proof of deployment or recovery. RDS/S3 are expansion tracks. See [the current-state audit](current-state-audit-2026-09-14.md) for test results, historical artifacts, and unverified claims.
+
 # Architecture — AWS Smart Backup Pipeline
 
 ## Overview

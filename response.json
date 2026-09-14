@@ -1,0 +1,1 @@
+{"statusCode": 200, "body": "{\"success\": [{\"instance_id\": \"i-02fbae715544faba3\", \"volume_id\": \"vol-0b0f47d98ac7a3acd\", \"snapshot_id\": \"snap-0a46ffe63b6ee7309\"}], \"failed\": []}"}
