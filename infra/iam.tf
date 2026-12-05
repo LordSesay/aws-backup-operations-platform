@@ -63,8 +63,7 @@ resource "aws_iam_role_policy" "backup_lambda_policy" {
           "s3:PutObjectTagging",
           "s3:CreateBucket",
           "s3:PutBucketVersioning",
-          "s3:PutBucketLifecycleConfiguration",
-          "s3:HeadBucket"
+          "s3:PutLifecycleConfiguration"
         ]
         Resource = "*"
       },

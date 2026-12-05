@@ -33,7 +33,7 @@ resource "aws_cloudwatch_event_rule" "cleanup_schedule" {
   name                = "aws-backup-cleanup-schedule"
   description         = "Delete expired automated snapshots"
   schedule_expression = "cron(0 4 * * ? *)"
-  state               = "ENABLED"
+  state               = var.enable_retention_cleanup ? "ENABLED" : "DISABLED"
 }
 
 resource "aws_cloudwatch_event_target" "cleanup_target" {

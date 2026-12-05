@@ -8,7 +8,7 @@ Secondary: RDS snapshot and S3 bucket backup (expansion modules).
 import boto3
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 logging.basicConfig(
@@ -170,14 +170,15 @@ class BackupManager:
     def cleanup_ec2_snapshots(self) -> Dict:
         """Delete automated EBS snapshots older than the retention period."""
         results = {'ec2_snapshots_deleted': 0}
-        cutoff = datetime.now() - timedelta(days=self.retention_days)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=self.retention_days)
 
         try:
             snapshots = self.ec2.describe_snapshots(OwnerIds=['self'])
             for snap in snapshots['Snapshots']:
                 tags = {t['Key']: t['Value'] for t in snap.get('Tags', [])}
                 if (tags.get('AutomatedBackup') == 'true' and
-                        snap['StartTime'].replace(tzinfo=None) < cutoff):
+                        tags.get('ManagedBy') == 'aws-backup-operations-platform' and
+                        snap['StartTime'] < cutoff):
                     self.ec2.delete_snapshot(SnapshotId=snap['SnapshotId'])
                     results['ec2_snapshots_deleted'] += 1
                     logger.info(f"Deleted expired snapshot: {snap['SnapshotId']}")

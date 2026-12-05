@@ -35,3 +35,9 @@ variable "backup_retention_days" {
     error_message = "backup_retention_days must be greater than 0."
   }
 }
+
+variable "enable_retention_cleanup" {
+  description = "Opt in to scheduled deletion of expired project-owned EBS snapshots"
+  type        = bool
+  default     = false
+}

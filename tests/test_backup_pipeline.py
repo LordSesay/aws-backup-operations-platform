@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
+import json
 import sys
 
 import pytest
@@ -36,10 +37,13 @@ def snapshot(
     snapshot_id: str,
     age_days: int,
     automated: bool = True,
+    managed_by: str | None = "aws-backup-operations-platform",
 ) -> dict:
     tags = []
     if automated:
         tags.append({"Key": "AutomatedBackup", "Value": "true"})
+    if managed_by is not None:
+        tags.append({"Key": "ManagedBy", "Value": managed_by})
 
     return {
         "SnapshotId": snapshot_id,
@@ -307,6 +311,18 @@ def test_unmanaged_snapshot_is_never_deleted(
     manager.ec2.delete_snapshot.assert_not_called()
 
 
+@pytest.mark.parametrize("managed_by", [None, "another-platform"])
+def test_retention_does_not_delete_another_platforms_automated_snapshot(
+    manager: BackupManager, managed_by: str | None,
+) -> None:
+    manager.ec2.describe_snapshots.return_value = {
+        "Snapshots": [snapshot("snap-foreign", age_days=90, managed_by=managed_by)],
+    }
+
+    assert manager.cleanup_old_backups() == {"ec2_snapshots_deleted": 0}
+    manager.ec2.delete_snapshot.assert_not_called()
+
+
 def test_active_cleanup_does_not_call_rds(
     manager: BackupManager,
 ) -> None:
@@ -332,3 +348,24 @@ def test_configured_bucket_avoids_unnecessary_sts_call(
 
     assert manager.backup_bucket == "configured-backup-bucket"
     account_lookup.assert_not_called()
+
+
+def test_deployed_lambda_entrypoint_routes_ec2_and_serializes_result(
+    manager: BackupManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lambda_handler import lambda_handler
+
+    monkeypatch.setattr("lambda_handler.BackupManager", lambda: manager)
+    manager.ec2.describe_instances.return_value = describe_response(
+        ec2_instance("i-drill", ["vol-drill"]),
+    )
+    manager.ec2.create_snapshot.return_value = {"SnapshotId": "snap-drill"}
+
+    response = lambda_handler({"backup_type": "ec2"}, None)
+
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"]) == {
+        "success": [{"instance_id": "i-drill", "volume_id": "vol-drill",
+                     "snapshot_id": "snap-drill"}],
+        "failed": [],
+    }

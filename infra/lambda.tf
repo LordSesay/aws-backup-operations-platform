@@ -1,6 +1,7 @@
 data "archive_file" "backup_lambda_zip" {
   type        = "zip"
   source_dir  = "${path.module}/../src"
+  excludes    = ["__pycache__"]
   output_path = "${path.module}/backup_lambda.zip"
 }
 
